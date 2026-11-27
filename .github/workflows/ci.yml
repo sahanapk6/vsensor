@@ -1,0 +1,26 @@
+name: build-and-test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kernel headers
+        run: sudo apt-get update && sudo apt-get install -y linux-headers-$(uname -r)
+
+      - name: Build module and CLI
+        run: make all
+
+      - name: Static check (checkpatch)
+        run: |
+          curl -sSfLo checkpatch.pl https://raw.githubusercontent.com/torvalds/linux/master/scripts/checkpatch.pl
+          curl -sSfLo spelling.txt https://raw.githubusercontent.com/torvalds/linux/master/scripts/spelling.txt
+          perl checkpatch.pl --no-tree --terse -f driver/vsensor.c || true
+
+      - name: Load, exercise and unload the driver
+        run: make test
