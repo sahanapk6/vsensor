@@ -20,10 +20,10 @@ jobs:
       - name: Build module and CLI (warnings are errors)
         run: make all KCFLAGS=-Werror
 
-      - name: checkpatch
+      - name: checkpatch (pinned to v6.12, the version the driver targets)
         run: |
-          curl -sSfLo checkpatch.pl https://raw.githubusercontent.com/torvalds/linux/master/scripts/checkpatch.pl
-          curl -sSfLo spelling.txt https://raw.githubusercontent.com/torvalds/linux/master/scripts/spelling.txt
+          curl -sSfLo checkpatch.pl https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/checkpatch.pl
+          curl -sSfLo spelling.txt https://raw.githubusercontent.com/torvalds/linux/v6.12/scripts/spelling.txt
           perl checkpatch.pl --no-tree --terse -f driver/vsensor.c
 
       - name: Load, exercise and unload the driver against i2c-stub
