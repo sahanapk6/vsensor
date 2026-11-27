@@ -10,17 +10,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install kernel headers
-        run: sudo apt-get update && sudo apt-get install -y linux-headers-$(uname -r)
+      - name: Install headers, i2c-stub and i2c-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y linux-headers-$(uname -r) i2c-tools
+          # i2c-stub ships in the "extra" modules package on Ubuntu kernels
+          sudo apt-get install -y linux-modules-extra-$(uname -r) || true
 
-      - name: Build module and CLI
-        run: make all
+      - name: Build module and CLI (warnings are errors)
+        run: make all KCFLAGS=-Werror
 
-      - name: Static check (checkpatch)
+      - name: checkpatch
         run: |
           curl -sSfLo checkpatch.pl https://raw.githubusercontent.com/torvalds/linux/master/scripts/checkpatch.pl
           curl -sSfLo spelling.txt https://raw.githubusercontent.com/torvalds/linux/master/scripts/spelling.txt
-          perl checkpatch.pl --no-tree --terse -f driver/vsensor.c || true
+          perl checkpatch.pl --no-tree --terse -f driver/vsensor.c
 
-      - name: Load, exercise and unload the driver
+      - name: Load, exercise and unload the driver against i2c-stub
         run: make test

@@ -1,112 +1,141 @@
-# vsensor — a virtual sensor Linux kernel driver
+# vsensor: TMP102 I2C temperature sensor driver for Linux
 
-A Linux kernel module that exposes a **simulated temperature sensor** as a
-character device, `/dev/vsensor`. It behaves like a real sensor driver: a
-periodic "data ready" event produces timestamped samples into a hardware-style
-FIFO, and user space reads them with `read`, waits with `poll`, and configures
-the device with `ioctl`. No hardware needed.
+An out-of-tree Linux kernel driver for the **TI TMP102** I2C temperature
+sensor. It binds through the device tree (or the I2C id table), talks to the
+chip over SMBus, and streams timestamped samples to user space through a
+character device, `/dev/vsensorN`, with `read`, `poll` and `ioctl`.
+
+You don't need the hardware to try it: the test suite uses the kernel's
+`i2c-stub` module as a fake TMP102, both in GitHub Actions and in QEMU. A
+Raspberry Pi device-tree overlay is included for the real chip.
 
 ```
-   kernel space                                        user space
- ┌──────────────────────────────────────────────┐
- │  timer_list (softirq, every period_ms)        │
- │   = fake "data ready" IRQ                     │
- │        │ produce                              │
- │        ▼                                      │
- │  kfifo[64] of vsensor_sample  ◄─ spinlock ─┐  │   read()  ──► samples
- │   (full → drop oldest, count overrun)      │  │   poll()  ──► POLLIN when ready
- │        │ wake_up                           │  │   ioctl() ──► period / stats / flush
- │        ▼                                   │  │
- │  wait queue ──► vsensor_read / vsensor_poll┘  │◄── /dev/vsensor (misc device)
- └──────────────────────────────────────────────┘
+ user space            /dev/vsensor0 ── read() / poll() / ioctl()
+ ─────────────────────────────▲───────────────────────────────────────
+ kernel                       │ wake_up
+                     kfifo[64] of samples   (full → drop oldest, count overrun)
+                              ▲ spinlock
+   ALERT pin ──► threaded IRQ ─┤
+                              │ mod_delayed_work
+                     delayed_work (kworker, every period_ms)
+                              │ i2c_smbus_read_word_swapped()
+ ─────────────────────────────▼───────────────────────────────────────
+ bus                 I2C adapter ──► TMP102 @ 0x48   (or i2c-stub in tests)
 ```
 
-## Features
+## What it shows
 
-| Feature | How |
+| Area | Detail |
 |---|---|
-| Character device | `misc_register`, dynamic minor, `/dev/vsensor` |
-| Producer / consumer | `timer_list` callback (softirq) → `kfifo` → `read()` (process context) |
-| Locking | `spin_lock` in the timer, `spin_lock_bh` in process context |
-| Blocking + non-blocking I/O | wait queue + `wait_event_interruptible`; `O_NONBLOCK` → `-EAGAIN` |
-| `poll` / `select` / `epoll` | `poll_wait` on the same wait queue |
-| ioctl ABI | shared uapi header, `_IOW`/`_IOR`, `compat_ptr_ioctl` for 32-bit apps |
-| Overrun handling | full FIFO drops the oldest sample; `seq` gaps make drops visible |
-| Power-aware | sampling starts on first `open`, stops on last `close` |
+| I2C client driver | `module_i2c_driver`, `of_match_table` + `i2c_device_id`, `i2c_check_functionality` |
+| Register access | big-endian SMBus words (`_swapped`), 12-bit two's-complement decode with `sign_extend32` |
+| Power management | chip sleeps (config `SD` bit) whenever nobody has the device open |
+| Deferred work | I2C sleeps, so sampling runs in a `delayed_work`, not a timer |
+| Interrupts | optional ALERT pin as a threaded IRQ that triggers an immediate sample |
+| Char device | one misc device per chip, numbered with an IDA |
+| Producer / consumer | kfifo + spinlock + wait queue; blocking and `O_NONBLOCK` reads; `poll` |
+| Device lifetime | `kref`: the chip can be unbound while files are open; readers get `-ENODEV`, not a crash |
+| ioctl ABI | shared uapi header, `_IOW`/`_IOR`, `compat_ptr_ioctl` |
+| Testing | `i2c-stub` fake chip; lockdep + atomic-sleep checks in QEMU; CI on every push |
 
-### Sample format
+## Layout
 
-```c
-struct vsensor_sample {
-    __u64 timestamp_ns; // CLOCK_MONOTONIC
-    __u32 seq;          // +1 per sample; a gap means samples were dropped
-    __s32 value_mc;     // milli-degrees C (integer math only in the kernel)
-};
-```
-
-### ioctls
-
-| ioctl | Meaning |
+| Path | What it is |
 |---|---|
-| `VSENSOR_IOC_SET_PERIOD` | set sampling period, 10–10000 ms (`-EINVAL` otherwise) |
-| `VSENSOR_IOC_GET_PERIOD` | read current period |
-| `VSENSOR_IOC_GET_STATS` | produced / consumed / overruns / FIFO level |
-| `VSENSOR_IOC_FLUSH` | empty the FIFO |
+| `driver/vsensor.c` | the driver |
+| `include/vsensor_ioctl.h` | ioctl numbers, sample and stats structs (kernel + user) |
+| `tools/vsensor_cli.c` | user-space tool: `read`, `poll`, `period`, `stats`, `flush` |
+| `scripts/test.sh` | end-to-end test against `i2c-stub` (run as root) |
+| `scripts/qemu-test.sh` | same test inside a QEMU VM, no root needed |
+| `dts/vtmp102-overlay.dts` | Raspberry Pi overlay: I2C1 @ 0x48, ALERT on GPIO17 |
+| `.github/workflows/ci.yml` | build with `-Werror`, checkpatch, load + test + unload |
 
-## Build and run
+## Build and test (no hardware)
 
-Needs a Linux machine (or VM) with headers for the running kernel:
+On Linux 6.3 or newer:
 
 ```bash
-sudo apt install build-essential linux-headers-$(uname -r)
-make                      # builds driver/vsensor.ko and tools/vsensor_cli
-make load                 # insmod with period_ms=50
-./tools/vsensor_cli read 10
-./tools/vsensor_cli poll 10
-./tools/vsensor_cli period 200
+sudo apt install build-essential linux-headers-$(uname -r) i2c-tools
+sudo apt install linux-modules-extra-$(uname -r)   # Ubuntu: provides i2c-stub
+make            # driver/vsensor.ko + tools/vsensor_cli
+make test       # sudo ./scripts/test.sh
+```
+
+What the test checks:
+
+- probe finds the chip and puts it to sleep
+- blocking read decodes 25.000 °C, and poll read decodes −10.500 °C after the register changes
+- an out-of-range period is rejected with `EINVAL`
+- the chip is awake while the device is open and asleep after the last close
+- FIFO overflow drops the oldest samples and counts them; flush empties the FIFO
+- unbinding the chip while a reader is blocked returns `ENODEV`, the device node goes away, and the module unloads
+- no kernel warnings, lockdep reports or sleep-in-atomic bugs
+
+Or, in a VM with a debug kernel (`CONFIG_I2C_STUB=m`, `CONFIG_PROVE_LOCKING=y`):
+
+```bash
+KDIR=~/linux ./scripts/qemu-test.sh
+```
+
+## Use it by hand with the fake chip
+
+```bash
+sudo modprobe i2c-stub chip_addr=0x48
+BUS=$(i2cdetect -l | awk '/SMBus stub/ {sub("i2c-","",$1); print $1}')
+sudo i2cset -y $BUS 0x48 0x01 0xa060 w     # config register (byte-swapped)
+sudo i2cset -y $BUS 0x48 0x00 0x0019 w     # 25.0 C
+sudo insmod driver/vsensor.ko
+echo vtmp102 0x48 | sudo tee /sys/bus/i2c/devices/i2c-$BUS/new_device
+
+./tools/vsensor_cli read 5
+./tools/vsensor_cli period 100
 ./tools/vsensor_cli stats
-make unload
-sudo dmesg | grep vsensor
 ```
 
-Example output:
-
 ```
-seq=0      t=5123.402118733  22.731 C
-seq=1      t=5123.452131904  23.104 C
-seq=2      t=5123.502127310  23.388 C
+seq=0      t=812.402118733  25.000 C
+seq=1      t=812.652131904  25.000 C
 ```
 
-## Tests
+## On a Raspberry Pi with a real TMP102
 
-`make test` (root) loads the module and checks blocking reads, poll reads,
-period validation, FIFO overrun behavior, flush, and clean unload.
-GitHub Actions builds the module against the runner's kernel and runs the
-same test on every push.
+Wire VCC to 3.3 V, GND to GND, SDA to GPIO2, SCL to GPIO3 and ADD0 to GND
+(address 0x48). ALERT to GPIO17 is optional.
+
+```bash
+dtc -@ -I dts -O dtb -o vtmp102.dtbo dts/vtmp102-overlay.dts
+sudo cp vtmp102.dtbo /boot/firmware/overlays/
+echo "dtoverlay=vtmp102" | sudo tee -a /boot/firmware/config.txt
+make && sudo insmod driver/vsensor.ko && sudo reboot
+./tools/vsensor_cli read 10        # warm the sensor with your finger
+```
 
 ## Design notes
 
-- **Why a timer instead of a thread?** A timer callback is the closest
-  stand-in for a hardware interrupt: short, non-sleeping, atomic context. It
-  forces the same locking rules a real IRQ handler would.
-- **Why `spin_lock_bh` in read/ioctl?** The timer runs in softirq context. If
-  process context held a plain spinlock and the softirq fired on the same CPU,
-  it would spin forever: a deadlock. `_bh` disables softirqs while holding it.
-- **Why drop the oldest sample on overflow?** That's what most sensor FIFOs do
-  in "stream" mode: fresh data is worth more than stale data. The `seq` field
-  lets the reader see exactly how many samples it missed.
-- **Why copy to a stack buffer before `copy_to_user`?** `copy_to_user` can
-  sleep (page fault), and you must never sleep while holding a spinlock.
-- **Stopping the timer safely:** clear `active` first so the callback stops
-  re-arming itself, then `timer_delete_sync` waits for any running callback.
+- **Why a workqueue, not a timer?** I2C transfers sleep. A timer callback
+  runs in softirq context, where sleeping is a bug. A `delayed_work` runs in a
+  kworker thread, so it can sleep.
+- **Two locks with two jobs.** A mutex guards chip access, open count and
+  lifetime (all in sleepable context). A spinlock guards only the FIFO and
+  counters, so `read` and `poll` never wait behind a slow bus transfer.
+- **Don't touch user memory under a spinlock.** Samples go into a stack
+  buffer under the lock; `copy_to_user` (which can fault and sleep) happens
+  after unlocking.
+- **Hot-unplug safety.** `remove()` runs in this order: deregister the misc
+  device (no new opens), set `gone` under the mutex, free the IRQ, cancel the
+  work, wake readers, drop the probe reference. Each open file holds its own
+  `kref`, so memory is freed only when the last user is done.
+- **Why not hwmon or IIO?** In mainline, a TMP102 belongs in hwmon (and the
+  `tmp102` driver already exists, which is why this one binds as `vtmp102`).
+  A custom char device is used here to show the full file_operations path.
+  Porting to IIO with a triggered buffer is a natural next step.
 
-## Ideas for next steps
+## Next steps
 
-- `mmap` a ring buffer to user space for zero-copy reads
-- sysfs attributes (`/sys/class/misc/vsensor/period_ms`)
-- per-open-file readers, each with its own FIFO
-- a platform driver + device tree binding, ported to a Raspberry Pi with a
-  real I2C temperature sensor
+- IIO version with a triggered buffer, then compare it with this one
+- threshold ioctls (`T_LOW`/`T_HIGH`) and interrupt (not comparator) mode for ALERT
+- runtime PM (`pm_runtime_*`) instead of manual shutdown on open/close
+- `mmap` ring buffer for zero-copy reads
 
 ## License
 

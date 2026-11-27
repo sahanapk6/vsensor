@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * vsensor_cli - user-space tool for /dev/vsensor.
+ * vsensor_cli - user-space tool for /dev/vsensorN.
+ *
+ *   vsensor_cli [-d /dev/vsensorN] CMD [ARG]   (default /dev/vsensor0)
  *
  *   vsensor_cli read  [N]   blocking read of N samples (default 10)
  *   vsensor_cli poll  [N]   O_NONBLOCK + poll(2) with a 1 s timeout
@@ -19,15 +21,17 @@
 
 #include "vsensor_ioctl.h"
 
-#define DEV_PATH "/dev/" VSENSOR_DEV_NAME
+#define DEFAULT_DEV "/dev/" VSENSOR_DEV_PREFIX "0"
 
 static void print_sample(const struct vsensor_sample *s, __u32 *expected)
 {
-	printf("seq=%-6u t=%llu.%09llu  %d.%03d C",
+	int mc = s->value_mc;
+
+	printf("seq=%-6u t=%llu.%09llu  %s%d.%03d C",
 	       s->seq,
 	       (unsigned long long)(s->timestamp_ns / 1000000000ULL),
 	       (unsigned long long)(s->timestamp_ns % 1000000000ULL),
-	       s->value_mc / 1000, abs(s->value_mc % 1000));
+	       mc < 0 ? "-" : "", abs(mc) / 1000, abs(mc) % 1000);
 	if (*expected && s->seq != *expected)
 		printf("   <-- gap: %u sample(s) dropped", s->seq - *expected);
 	putchar('\n');
@@ -103,6 +107,7 @@ static int cmd_stats(int fd)
 	printf("produced   : %llu\n", (unsigned long long)st.produced);
 	printf("consumed   : %llu\n", (unsigned long long)st.consumed);
 	printf("overruns   : %llu\n", (unsigned long long)st.overruns);
+	printf("i2c_errors : %llu\n", (unsigned long long)st.i2c_errors);
 	printf("fifo_level : %u\n", st.fifo_level);
 	return 0;
 }
@@ -110,22 +115,29 @@ static int cmd_stats(int fd)
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"usage: %s read [N] | poll [N] | period MS | stats | flush\n",
+		"usage: %s [-d DEV] read [N] | poll [N] | period MS | stats | flush\n",
 		prog);
 }
 
 int main(int argc, char **argv)
 {
+	const char *dev = DEFAULT_DEV;
 	int fd, ret = 0;
 
+	if (argc > 2 && !strcmp(argv[1], "-d")) {
+		dev = argv[2];
+		argv += 2;
+		argc -= 2;
+	}
 	if (argc < 2) {
 		usage(argv[0]);
 		return 2;
 	}
 
-	fd = open(DEV_PATH, O_RDONLY);
+	fd = open(dev, O_RDONLY);
 	if (fd < 0) {
-		perror("open " DEV_PATH " (is the module loaded?)");
+		fprintf(stderr, "open %s: %s (is the driver bound?)\n", dev,
+			strerror(errno));
 		return 1;
 	}
 

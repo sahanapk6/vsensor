@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Raspberry Pi overlay: TMP102 on I2C1 (GPIO2 = SDA, GPIO3 = SCL), address
+ * 0x48 (ADD0 tied to GND). ALERT is wired to GPIO17 (optional).
+ *
+ *   dtc -@ -I dts -O dtb -o vtmp102.dtbo vtmp102-overlay.dts
+ *   sudo cp vtmp102.dtbo /boot/firmware/overlays/
+ *   echo "dtoverlay=vtmp102" | sudo tee -a /boot/firmware/config.txt
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&i2c1>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			tmp102@48 {
+				compatible = "sahanapk,vtmp102";
+				reg = <0x48>;
+				interrupt-parent = <&gpio>;
+				interrupts = <17 2>; /* 2 = falling edge; ALERT is active low */
+			};
+		};
+	};
+};
